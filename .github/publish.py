@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import urllib.request
 
 REPO = "FranklyCreative/FrameOne-Releases"
 SIGNER = "98ee7414a8d49d67e0885ccc1e91667af358b2b48a002fb00c9c5f3263e3b511"
@@ -48,8 +47,10 @@ def verify(apk, checksum, tag, code):
     require("native-code: 'arm64-v8a'" in manifest and
             "uses-permission: name='android.permission.REQUEST_INSTALL_PACKAGES'" in manifest,
             "Expected the arm64 GitHub flavor")
-    with urllib.request.urlopen(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=30) as r:
-        check_upgrade(json.load(r), tag, code)
+    # The preceding step uses GitHub's API quota without passing a token to the
+    # package inspection tools. Publish checks the live version again before writing.
+    latest = Path(os.environ["RUNNER_TEMP"]) / "screenrig-latest.json"
+    check_upgrade(json.loads(latest.read_text()), tag, code)
     print(f"Verified {apk.name}, versionCode {code}, SHA-256 {digest(apk)}")
 
 
