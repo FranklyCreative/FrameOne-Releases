@@ -1,7 +1,15 @@
 name: Verify and publish ScreenRig
 on:
-  push:
-    branches: [ 'ota/v*' ]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Delivery branch name (ota/vX.Y.Z-VERSION_CODE-RUN_ID.RUN_ATTEMPT)
+        required: false
+        type: string
+  repository_dispatch:
+    types: [ screenrig-ota ]
+  schedule:
+    - cron: '*/5 * * * *'
 
 permissions:
   contents: write
@@ -12,27 +20,103 @@ concurrency:
 
 jobs:
   publish:
-    if: github.event.created && !github.event.deleted
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v6
+      - name: Checkout trusted verifier from main
+        uses: actions/checkout@v6
         with:
+          ref: main
+          persist-credentials: false
+      - name: Resolve and validate delivery branch
+        id: delivery
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_BRANCH: ${{ inputs.branch || github.event.client_payload.branch || '' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          BRANCH_RE = re.compile(r"^ota/v(\d+)\.(\d+)\.(\d+)-(\d+)-(\d+)\.(\d+)$")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          requested = os.environ.get("INPUT_BRANCH", "").strip()
+
+          def write_output(branch="", sha=""):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"branch={branch}\n")
+                  fh.write(f"sha={sha}\n")
+
+          if requested:
+              if not BRANCH_RE.fullmatch(requested):
+                  raise SystemExit(f"Invalid delivery branch name: {requested!r}")
+              sha = subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/git/ref/heads/{requested}", "--jq", ".object.sha"],
+                  text=True,
+              ).strip()
+              if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                  raise SystemExit(f"Unexpected commit SHA for {requested}: {sha!r}")
+              write_output(requested, sha)
+          else:
+              raw = subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/git/matching-refs/heads/ota/v?per_page=100"],
+                  text=True,
+              )
+              refs = json.loads(raw)
+              candidates = []
+              for item in refs:
+                  ref = item.get("ref", "")
+                  if not ref.startswith("refs/heads/"):
+                      continue
+                  name = ref[len("refs/heads/"):]
+                  match = BRANCH_RE.fullmatch(name)
+                  sha = (item.get("object") or {}).get("sha", "")
+                  if match and re.fullmatch(r"[0-9a-f]{40}", sha):
+                      sort_key = tuple(int(g) for g in match.groups())
+                      candidates.append((sort_key, name, sha))
+              if not candidates:
+                  print("No pending OTA delivery branches found.")
+                  write_output()
+              else:
+                  _, name, sha = max(candidates)
+                  print(f"Selected delivery branch {name} ({sha})")
+                  write_output(name, sha)
+          PY
+      - name: Checkout untrusted delivery branch into isolated directory
+        if: steps.delivery.outputs.branch != ''
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.delivery.outputs.sha }}
+          path: delivery
           persist-credentials: false
       - name: Read the current public version using the workflow API quota
+        if: steps.delivery.outputs.branch != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/screenrig-latest.json"
       - name: Verify package, signing identity, checksum and upgrade path
-        run: python3 .github/publish.py verify
+        if: steps.delivery.outputs.branch != ''
+        env:
+          DELIVERY_BRANCH: ${{ steps.delivery.outputs.branch }}
+        run: python3 .github/publish.py verify delivery
       - name: Publish both verified assets together from a draft
+        if: steps.delivery.outputs.branch != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/publish.py publish
+          DELIVERY_BRANCH: ${{ steps.delivery.outputs.branch }}
+        run: python3 .github/publish.py publish delivery
       - name: Drop the temporary delivery branch after publication
+        if: steps.delivery.outputs.branch != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          DELIVERY_BRANCH: ${{ steps.delivery.outputs.branch }}
+          DELIVERY_SHA: ${{ steps.delivery.outputs.sha }}
         run: |
           set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
-          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
+          [[ "$DELIVERY_BRANCH" =~ ^ota/v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-[0-9]+\.[0-9]+$ ]]
+          [[ "$DELIVERY_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$DELIVERY_BRANCH" --jq .object.sha)" = "$DELIVERY_SHA"
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$DELIVERY_BRANCH"

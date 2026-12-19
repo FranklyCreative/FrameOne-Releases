@@ -87,11 +87,39 @@ def publish(apk, checksum, tag, code):
     print(release["html_url"])
 
 
+DELIVERY_REF_RE = re.compile(r"ota/(v\d+\.\d+\.\d+)-(\d+)-\d+\.\d+")
+
+
+def parse_delivery_ref(ref):
+    match = DELIVERY_REF_RE.fullmatch(ref)
+    require(match, "Wrong delivery ref")
+    return match[1], int(match[2])
+
+
+def resolve_delivery_files(delivery_dir, tag):
+    require(delivery_dir and "\x00" not in delivery_dir, "Missing delivery directory")
+    raw_dir = Path(delivery_dir)
+    require(".." not in raw_dir.parts, "Path traversal rejected")
+    require(raw_dir.exists() and raw_dir.is_dir() and not raw_dir.is_symlink(),
+            "Invalid delivery directory")
+    base = raw_dir.resolve(strict=True)
+    apk_name = f"ScreenRig-github-{tag}-arm64.apk"
+    checksum_name = f"{apk_name}.sha256"
+    files = []
+    for name in (apk_name, checksum_name):
+        candidate = base / name
+        require(not candidate.is_symlink() and candidate.is_file(), "Missing release files")
+        resolved = candidate.resolve(strict=True)
+        require(resolved.parent == base, "Path traversal rejected")
+        files.append(resolved)
+    return files[0], files[1]
+
+
 if __name__ == "__main__":
-    match = re.fullmatch(r"ota/(v\d+\.\d+\.\d+)-(\d+)-\d+\.\d+", os.environ["GITHUB_REF_NAME"])
-    require(match and os.environ["GITHUB_REPOSITORY"] == REPO, "Wrong delivery ref or repository")
-    tag, code = match[1], int(match[2])
-    apk = Path(f"ScreenRig-github-{tag}-arm64.apk")
-    checksum = Path(f"{apk}.sha256")
-    require(all(p.is_file() and not p.is_symlink() for p in [apk, checksum]), "Missing release files")
+    require(len(sys.argv) in (3, 4) and sys.argv[1] in ("verify", "publish"),
+            "Usage: publish.py <verify|publish> <delivery_dir> [delivery_branch]")
+    require(os.environ.get("GITHUB_REPOSITORY") == REPO, "Wrong delivery ref or repository")
+    delivery_ref = sys.argv[3] if len(sys.argv) == 4 else os.environ.get("DELIVERY_BRANCH", "")
+    tag, code = parse_delivery_ref(delivery_ref)
+    apk, checksum = resolve_delivery_files(sys.argv[2], tag)
     {"verify": verify, "publish": publish}[sys.argv[1]](apk, checksum, tag, code)
