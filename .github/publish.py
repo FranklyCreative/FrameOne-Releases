@@ -32,7 +32,10 @@ def digest(file):
 
 
 def verify(apk, checksum, tag, code):
-    require(checksum.read_text().strip() == f"{digest(apk)}  {apk.name}", "Checksum mismatch")
+    apk_digest = digest(apk)
+    checksum_bytes = checksum.read_bytes()
+    checksum_digest = hashlib.sha256(checksum_bytes).hexdigest()
+    require(checksum_bytes.decode().strip() == f"{apk_digest}  {apk.name}", "Checksum mismatch")
     sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools"
     tools = max((p for p in sdk.iterdir() if re.fullmatch(r"\d+\.\d+\.\d+", p.name)),
                 key=lambda p: version("v" + p.name))
@@ -51,7 +54,10 @@ def verify(apk, checksum, tag, code):
     # package inspection tools. Publish checks the live version again before writing.
     latest = Path(os.environ["RUNNER_TEMP"]) / "screenrig-latest.json"
     check_upgrade(json.loads(latest.read_text()), tag, code)
-    print(f"Verified {apk.name}, versionCode {code}, SHA-256 {digest(apk)}")
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with Path(output).open("a", encoding="utf-8") as handle:
+            handle.write(f"apk_sha256={apk_digest}\nchecksum_sha256={checksum_digest}\n")
+    print(f"Verified {apk.name}, versionCode {code}, SHA-256 {apk_digest}")
 
 
 def gh(*args):
@@ -59,6 +65,14 @@ def gh(*args):
 
 
 def publish(apk, checksum, tag, code):
+    apk_digest = digest(apk)
+    checksum_digest = digest(checksum)
+    expected_apk = os.environ.get("EXPECTED_APK_SHA256", "")
+    expected_checksum = os.environ.get("EXPECTED_CHECKSUM_SHA256", "")
+    require(re.fullmatch(r"[0-9a-f]{64}", expected_apk) and apk_digest == expected_apk,
+            "APK digest does not match verified output")
+    require(re.fullmatch(r"[0-9a-f]{64}", expected_checksum) and checksum_digest == expected_checksum,
+            "Checksum digest does not match verified output")
     check_upgrade(json.loads(gh("api", f"repos/{REPO}/releases/latest")), tag, code)
     notes = (f"Signed arm64-v8a ScreenRig Android update.\n\n- versionName: {tag[1:]}\n"
              f"- versionCode: {code}\n- SHA-256 checksum included for in-app verification.")
@@ -73,7 +87,7 @@ def publish(apk, checksum, tag, code):
     require(draft["draft"] and draft["body"].replace("\r\n", "\n") == notes,
             "Refusing to modify a different draft")
     url = f'{endpoint}/{draft["id"]}'
-    expected = {f.name: "sha256:" + digest(f) for f in files}
+    expected = {apk.name: "sha256:" + apk_digest, checksum.name: "sha256:" + checksum_digest}
     for asset in draft["assets"]:
         require(expected.get(asset["name"]) == asset["digest"], "Unexpected existing attachment")
     missing = [f for f in files if not any(a["name"] == f.name for a in draft["assets"])]

@@ -4,30 +4,49 @@ on:
     branches: [ 'ota/v*' ]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: screenrig-public-ota
   queue: max
 
 jobs:
-  publish:
+  verify:
     if: github.event.created && !github.event.deleted
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    outputs:
+      apk_sha256: ${{ steps.verify.outputs.apk_sha256 }}
+      checksum_sha256: ${{ steps.verify.outputs.checksum_sha256 }}
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Read the current public version using the workflow API quota
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/screenrig-latest.json"
       - name: Verify package, signing identity, checksum and upgrade path
+        id: verify
         run: python3 .github/publish.py verify
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Publish both verified assets together from a draft
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_APK_SHA256: ${{ needs.verify.outputs.apk_sha256 }}
+          EXPECTED_CHECKSUM_SHA256: ${{ needs.verify.outputs.checksum_sha256 }}
         run: python3 .github/publish.py publish
       - name: Drop the temporary delivery branch after publication
         env:
