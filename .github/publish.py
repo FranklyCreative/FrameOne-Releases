@@ -9,6 +9,7 @@ import sys
 
 REPO = "FranklyCreative/FrameOne-Releases"
 SIGNER = "98ee7414a8d49d67e0885ccc1e91667af358b2b48a002fb00c9c5f3263e3b511"
+RELEASES_PER_PAGE = 100
 
 
 def require(ok, message):
@@ -22,7 +23,8 @@ def version(value):
 
 
 def check_upgrade(latest, tag, code):
-    previous = re.search(r"(?m)^- versionCode: (\d+)\s*$", latest["body"])
+    body = latest.get("body") or ""
+    previous = re.search(r"(?m)^- versionCode: (\d+)\s*$", body)
     require(previous and code > int(previous[1]), "versionCode must increase")
     require(version(tag) > version(latest["tag_name"]), "Release tag must increase")
 
@@ -58,29 +60,56 @@ def gh(*args):
     return subprocess.check_output(["gh", *args], text=True)
 
 
+def iter_releases(endpoint, per_page=RELEASES_PER_PAGE):
+    page = 1
+    while True:
+        batch = json.loads(gh("api", f"{endpoint}?per_page={per_page}&page={page}"))
+        if not batch:
+            break
+        yield from batch
+        if len(batch) < per_page:
+            break
+        page += 1
+
+
 def publish(apk, checksum, tag, code):
     check_upgrade(json.loads(gh("api", f"repos/{REPO}/releases/latest")), tag, code)
     notes = (f"Signed arm64-v8a ScreenRig Android update.\n\n- versionName: {tag[1:]}\n"
              f"- versionCode: {code}\n- SHA-256 checksum included for in-app verification.")
     files = [apk, checksum]
     endpoint = f"repos/{REPO}/releases"
-    draft = next((r for r in json.loads(gh("api", endpoint))
-                  if r["draft"] and r["tag_name"] == tag), None)
+    draft = next((r for r in iter_releases(endpoint)
+                  if r.get("draft") and r.get("tag_name") == tag), None)
     if not draft:
         draft = json.loads(gh("api", endpoint, "-X", "POST", "-f", f"tag_name={tag}",
                               "-f", "target_commitish=main", "-f", f"name=ScreenRig {tag}",
                               "-f", f"body={notes}", "-F", "draft=true"))
-    require(draft["draft"] and draft["body"].replace("\r\n", "\n") == notes,
+    draft_body = (draft.get("body") or "").replace("\r\n", "\n")
+    require(draft.get("draft") and draft_body == notes,
             "Refusing to modify a different draft")
     url = f'{endpoint}/{draft["id"]}'
     expected = {f.name: "sha256:" + digest(f) for f in files}
-    for asset in draft["assets"]:
-        require(expected.get(asset["name"]) == asset["digest"], "Unexpected existing attachment")
-    missing = [f for f in files if not any(a["name"] == f.name for a in draft["assets"])]
+    kept_names = set()
+    for asset in draft.get("assets") or []:
+        name = asset.get("name")
+        state = asset.get("state", "uploaded")
+        if state == "starter":
+            gh("api", f"{endpoint}/assets/{asset['id']}", "-X", "DELETE")
+        elif name in expected:
+            if state == "uploaded" and asset.get("digest") == expected[name]:
+                kept_names.add(name)
+            else:
+                gh("api", f"{endpoint}/assets/{asset['id']}", "-X", "DELETE")
+        else:
+            require(False, "Unexpected existing attachment")
+    missing = [f for f in files if f.name not in kept_names]
     if missing:
         gh("release", "upload", tag, *missing, "--repo", REPO)
     draft = json.loads(gh("api", url))
-    require(draft["draft"] and {a["name"]: a["digest"] for a in draft["assets"]} == expected,
+    assets = draft.get("assets") or []
+    require(draft.get("draft") and len(assets) == len(expected)
+            and all(a.get("state", "uploaded") == "uploaded" for a in assets)
+            and {a["name"]: a.get("digest") for a in assets} == expected,
             "Draft assets did not match verified files")
     release = json.loads(gh("api", url, "-X", "PATCH", "-F", "draft=false",
                             "-F", "prerelease=false", "-f", "make_latest=true"))
