@@ -34,13 +34,20 @@ def digest(file):
 def verify(apk, checksum, tag, code):
     require(checksum.read_text().strip() == f"{digest(apk)}  {apk.name}", "Checksum mismatch")
     sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools"
-    tools = max((p for p in sdk.iterdir() if re.fullmatch(r"\d+\.\d+\.\d+", p.name)),
-                key=lambda p: version("v" + p.name))
+    candidates = [
+        p for p in (sdk.iterdir() if sdk.is_dir() else ())
+        if p.is_dir()
+        and re.fullmatch(r"\d+\.\d+\.\d+", p.name)
+        and (p / "apksigner").is_file()
+        and (p / "aapt2").is_file()
+    ]
+    require(candidates, "No Android build-tools directory with apksigner and aapt2 found")
+    tools = max(candidates, key=lambda p: version("v" + p.name))
     signature = subprocess.check_output(
         [tools / "apksigner", "verify", "--print-certs", apk], text=True)
     signers = re.findall(r"certificate SHA-256 digest: ([a-fA-F0-9]{64})", signature)
     require(set(signers) == {SIGNER}, "Unexpected signing certificate")
-    manifest = subprocess.check_output([tools / "aapt", "dump", "badging", apk], text=True)
+    manifest = subprocess.check_output([tools / "aapt2", "dump", "badging", apk], text=True)
     expected = f"package: name='com.frankonedigital.screenrig' versionCode='{code}' versionName='{tag[1:]}'"
     require(manifest.startswith(expected) and "application-debuggable" not in manifest,
             "Package, version or build type mismatch")
