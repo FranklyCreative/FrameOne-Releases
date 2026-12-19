@@ -29,10 +29,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/publish.py publish
-      - name: Drop the temporary delivery branch after publication
+      - name: Drop the temporary delivery branch
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
-          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
+          # Delete the temporary ota/v* branch even if verification or publishing failed.
+          # Because this workflow only triggers on branch creation, retries must push a new ota/v* branch.
+          if ! sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha 2>&1)"; then
+            if grep -qiE "404|Not Found" <<<"$sha"; then
+              exit 0
+            fi
+            printf '%s\n' "$sha" >&2
+            exit 1
+          fi
+          test "$sha" = "$GITHUB_SHA"
+          if ! out="$(gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME" 2>&1)"; then
+            if grep -qiE "404|Not Found|Reference does not exist" <<<"$out"; then
+              exit 0
+            fi
+            printf '%s\n' "$out" >&2
+            exit 1
+          fi
