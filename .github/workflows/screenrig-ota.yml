@@ -1,18 +1,42 @@
 name: Verify and publish ScreenRig
 on:
+  pull_request:
   push:
-    branches: [ 'ota/v*' ]
+    branches: [ 'main', 'ota/v*' ]
 
 permissions:
-  contents: write
-
-concurrency:
-  group: screenrig-public-ota
-  queue: max
+  contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: screenrig-ota-test-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check Python syntax
+        run: PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -m py_compile .github/publish.py .github/test_publish.py
+      - name: Run publisher unit tests
+        run: python3 -B -m unittest discover -s .github -p 'test_*.py' -v
+      - name: Lint workflow files
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VERSION=1.7.12
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" | tar -xz -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -ignore 'unexpected key "queue" for "concurrency" section' .github/workflows/screenrig-ota.yml
+
   publish:
-    if: github.event.created && !github.event.deleted
+    needs: test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/ota/v') && github.event.created && !github.event.deleted
+    permissions:
+      contents: write
+    concurrency:
+      group: screenrig-public-ota
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
